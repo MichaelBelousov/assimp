@@ -176,6 +176,14 @@ pub fn build(b: *std.Build) !void {
         example_c.defineCMacro("_WIN32", null);
     }
     b.installArtifact(example_c);
+
+    const out_zig_mod = b.addModule("assimp", .{
+        .root_source_file = b.path("./src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    out_zig_mod.linkLibrary(lib);
 }
 
 const unsupported_formats = [_][]const u8{
