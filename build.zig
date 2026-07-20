@@ -1,15 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const zig_version = builtin.zig_version;
-fn lazy_from_path(path_chars: []const u8, owner: *std.Build) std.Build.LazyPath {
-    if (zig_version.major > 0 or zig_version.minor >= 13) {
-        return std.Build.LazyPath{ .src_path = .{ .sub_path = path_chars, .owner = owner } };
-    } else if (zig_version.minor >= 12) {
-        return std.Build.LazyPath{ .path = path_chars };
-    } else unreachable;
-}
-
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -17,21 +8,26 @@ pub fn build(b: *std.Build) !void {
     const use_double_precision = b.option(bool, "double", "All data will be stored as double values") orelse false;
     const assimp = b.dependency("assimp", .{});
 
-    const lib = b.addStaticLibrary(.{
-        .name = "assimp",
-        .optimize = optimize,
+    const mod = b.createModule(.{
         .target = target,
+        .optimize = optimize,
+    });
+
+    const lib = b.addLibrary(.{
+        .name = "assimp",
+        .linkage = .static,
+        .root_module = mod,
     });
 
     if (target.result.os.tag == .windows) {
-        lib.defineCMacro("_WINDOWS", null);
-        lib.defineCMacro("_WIN32", null);
-        lib.defineCMacro("OPENDDL_STATIC_LIBARY", null);
+        mod.addCMacro("_WINDOWS", "");
+        mod.addCMacro("_WIN32", "");
+        mod.addCMacro("OPENDDL_STATIC_LIBARY", "");
     }
 
-    lib.linkLibC();
+    mod.link_libc = true;
     if (target.result.abi != .msvc) {
-        lib.linkLibCpp();
+        mod.link_libcpp = true;
     }
 
     const config_h = b.addConfigHeader(
@@ -41,20 +37,20 @@ pub fn build(b: *std.Build) !void {
         },
         .{ .ASSIMP_DOUBLE_PRECISION = use_double_precision },
     );
-    lib.addConfigHeader(config_h);
-    lib.addIncludePath(assimp.path("include"));
-    lib.addIncludePath(lazy_from_path("include", b));
+    mod.addConfigHeader(config_h);
+    mod.addIncludePath(assimp.path("include"));
+    mod.addIncludePath(b.path("include"));
 
-    lib.addIncludePath(assimp.path(""));
-    lib.addIncludePath(assimp.path("contrib"));
-    lib.addIncludePath(assimp.path("code"));
-    lib.addIncludePath(assimp.path("contrib/pugixml/src/"));
-    lib.addIncludePath(assimp.path("contrib/rapidjson/include"));
-    lib.addIncludePath(assimp.path("contrib/unzip"));
-    lib.addIncludePath(assimp.path("contrib/zlib"));
-    lib.addIncludePath(assimp.path("contrib/openddlparser/include"));
+    mod.addIncludePath(assimp.path(""));
+    mod.addIncludePath(assimp.path("contrib"));
+    mod.addIncludePath(assimp.path("code"));
+    mod.addIncludePath(assimp.path("contrib/pugixml/src/"));
+    mod.addIncludePath(assimp.path("contrib/rapidjson/include"));
+    mod.addIncludePath(assimp.path("contrib/unzip"));
+    mod.addIncludePath(assimp.path("contrib/zlib"));
+    mod.addIncludePath(assimp.path("contrib/openddlparser/include"));
 
-    lib.defineCMacro("RAPIDJSON_HAS_STDSTRING", "1");
+    mod.addCMacro("RAPIDJSON_HAS_STDSTRING", "1");
 
     lib.installConfigHeader(config_h);
     lib.installHeadersDirectory(
@@ -64,19 +60,19 @@ pub fn build(b: *std.Build) !void {
     );
 
     lib.installHeadersDirectory(
-        lazy_from_path("include", b),
+        b.path("include"),
         "",
         .{ .include_extensions = &.{ ".h", ".inl", ".hpp" } },
     );
 
-    lib.addCSourceFiles(.{
+    mod.addCSourceFiles(.{
         .root = assimp.path(""),
         .files = &sources.common,
         .flags = &.{},
     });
 
     inline for (comptime std.meta.declarations(sources.libraries)) |ext_lib| {
-        lib.addCSourceFiles(.{
+        mod.addCSourceFiles(.{
             .root = assimp.path(""),
             .files = &@field(sources.libraries, ext_lib.name),
             .flags = &.{},
@@ -86,7 +82,7 @@ pub fn build(b: *std.Build) !void {
     var enable_all = false;
     var enabled_formats = std.BufSet.init(b.allocator);
     defer enabled_formats.deinit();
-    var tokenizer = std.mem.tokenize(u8, formats, ",");
+    var tokenizer = std.mem.tokenizeScalar(u8, formats, ',');
     while (tokenizer.next()) |format| {
         if (std.mem.eql(u8, format, "all")) {
             enable_all = true;
@@ -114,68 +110,83 @@ pub fn build(b: *std.Build) !void {
         const enabled = enable_all or enabled_formats.contains(format_files.name);
 
         if (enabled) {
-            lib.addCSourceFiles(.{
+            mod.addCSourceFiles(.{
                 .root = assimp.path(""),
                 .files = &@field(sources.formats, format_files.name),
                 .flags = &.{},
             });
         } else {
-            const define_importer = b.fmt("ASSIMP_BUILD_NO_{}_IMPORTER", .{fmtUpperCase(format_files.name)});
-            const define_exporter = b.fmt("ASSIMP_BUILD_NO_{}_EXPORTER", .{fmtUpperCase(format_files.name)});
+            const upper = std.ascii.allocUpperString(b.allocator, format_files.name) catch @panic("OOM");
+            const define_importer = b.fmt("ASSIMP_BUILD_NO_{s}_IMPORTER", .{upper});
+            const define_exporter = b.fmt("ASSIMP_BUILD_NO_{s}_EXPORTER", .{upper});
 
-            lib.defineCMacro(define_importer, null);
-            lib.defineCMacro(define_exporter, null);
+            mod.addCMacro(define_importer, "");
+            mod.addCMacro(define_exporter, "");
         }
     }
 
     for (unsupported_formats) |unsupported_format| {
-        const define_importer = b.fmt("ASSIMP_BUILD_NO_{}_IMPORTER", .{fmtUpperCase(unsupported_format)});
-        const define_exporter = b.fmt("ASSIMP_BUILD_NO_{}_EXPORTER", .{fmtUpperCase(unsupported_format)});
+        const upper = std.ascii.allocUpperString(b.allocator, unsupported_format) catch @panic("OOM");
+        const define_importer = b.fmt("ASSIMP_BUILD_NO_{s}_IMPORTER", .{upper});
+        const define_exporter = b.fmt("ASSIMP_BUILD_NO_{s}_EXPORTER", .{upper});
 
-        lib.defineCMacro(define_importer, null);
-        lib.defineCMacro(define_exporter, null);
+        mod.addCMacro(define_importer, "");
+        mod.addCMacro(define_exporter, "");
     }
 
     b.installArtifact(lib);
 
-    const example_cpp = b.addExecutable(.{
-        .name = "static-example-cpp",
+    // Example executables are not needed by consumers of the `assimp` module.
+    // They are kept behind a non-default `examples` step so they never break
+    // the default build.
+    const examples = b.step("examples", "Build the static-example-c / static-example-cpp executables");
+
+    const example_cpp_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
     });
-    example_cpp.addCSourceFiles(.{
+    example_cpp_mod.link_libc = true;
+    if (target.result.abi != .msvc) {
+        example_cpp_mod.link_libcpp = true;
+    }
+    example_cpp_mod.addCSourceFiles(.{
+        .root = b.path(""),
         .files = &[_][]const u8{"src/example.cpp"},
         .flags = &[_][]const u8{"-std=c++17"},
     });
-    example_cpp.linkLibrary(lib);
-    example_cpp.linkLibC();
-    if (target.result.abi != .msvc) {
-        example_cpp.linkLibCpp();
-    }
-    example_cpp.addIncludePath(assimp.path("include"));
+    example_cpp_mod.linkLibrary(lib);
+    example_cpp_mod.addIncludePath(assimp.path("include"));
     if (target.result.os.tag == .windows) {
-        example_cpp.defineCMacro("_WINDOWS", null);
-        example_cpp.defineCMacro("_WIN32", null);
+        example_cpp_mod.addCMacro("_WINDOWS", "");
+        example_cpp_mod.addCMacro("_WIN32", "");
     }
-    b.installArtifact(example_cpp);
+    const example_cpp = b.addExecutable(.{
+        .name = "static-example-cpp",
+        .root_module = example_cpp_mod,
+    });
+    examples.dependOn(&b.addInstallArtifact(example_cpp, .{}).step);
 
-    const example_c = b.addExecutable(.{
-        .name = "static-example-c",
+    const example_c_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
     });
-    example_c.addCSourceFiles(.{
+    example_c_mod.link_libc = true;
+    example_c_mod.addCSourceFiles(.{
+        .root = b.path(""),
         .files = &[_][]const u8{"src/example.c"},
         .flags = &[_][]const u8{"-std=c99"},
     });
-    example_c.linkLibrary(lib);
-    example_c.linkLibC();
-    example_c.addIncludePath(assimp.path("include"));
+    example_c_mod.linkLibrary(lib);
+    example_c_mod.addIncludePath(assimp.path("include"));
     if (target.result.os.tag == .windows) {
-        example_c.defineCMacro("_WINDOWS", null);
-        example_c.defineCMacro("_WIN32", null);
+        example_c_mod.addCMacro("_WINDOWS", "");
+        example_c_mod.addCMacro("_WIN32", "");
     }
-    b.installArtifact(example_c);
+    const example_c = b.addExecutable(.{
+        .name = "static-example-c",
+        .root_module = example_c_mod,
+    });
+    examples.dependOn(&b.addInstallArtifact(example_c, .{}).step);
 
     const out_zig_mod = b.addModule("assimp", .{
         .root_source_file = b.path("./src/main.zig"),
@@ -581,25 +592,3 @@ const sources = struct {
         };
     };
 };
-
-const UpperCaseFormatter = std.fmt.Formatter(struct {
-    pub fn format(
-        string: []const u8,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) @TypeOf(writer).Error!void {
-        _ = fmt;
-        _ = options;
-
-        var tmp: [256]u8 = undefined;
-        var i: usize = 0;
-        while (i < string.len) : (i += tmp.len) {
-            try writer.writeAll(std.ascii.upperString(&tmp, string[i..@min(string.len, i + tmp.len)]));
-        }
-    }
-}.format);
-
-fn fmtUpperCase(string: []const u8) UpperCaseFormatter {
-    return UpperCaseFormatter{ .data = string };
-}

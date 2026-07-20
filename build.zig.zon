@@ -1,6 +1,7 @@
 .{
-    .name = "zig-assimp",
+    .name = .zig_assimp,
     .version = "5.3.1",
+    .fingerprint = 0x3e92a7cfd3fe3db9,
     .paths = .{
         "build.zig",
         "build.zig.zon",
